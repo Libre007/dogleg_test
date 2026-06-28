@@ -18,6 +18,9 @@
 #include <mutex>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <ctime>
+#include <vector>
 
 #define NSEC_PER_SEC 1000000000
 #define VECTOR_LEN 13000
@@ -43,6 +46,76 @@ Byte8 byte_8;
 uint64_t hs = 0;
 int is_killed= 0;//0-正常运行 1-设置零点  2-退出程序
 static OSAL_THREAD_HANDLE thread2;
+
+static bool homing_zero_sent = false;
+static bool homing_range_valid = false;
+static uint64_t homing_zero_hs = 0;
+static double joint1_min = std::numeric_limits<double>::max();
+static double joint1_max = -std::numeric_limits<double>::max();
+static double joint2_min = std::numeric_limits<double>::max();
+static double joint2_max = -std::numeric_limits<double>::max();
+
+static void update_range(double q1, double q2)
+{
+    if (!homing_range_valid)
+    {
+        joint1_min = joint1_max = q1;
+        joint2_min = joint2_max = q2;
+        homing_range_valid = true;
+        return;
+    }
+
+    joint1_min = std::min(joint1_min, q1);
+    joint1_max = std::max(joint1_max, q1);
+    joint2_min = std::min(joint2_min, q2);
+    joint2_max = std::max(joint2_max, q2);
+}
+
+static void write_homing_state()
+{
+    if (!homing_zero_sent || !homing_range_valid)
+    {
+        printf("homing state not written: zero/range is incomplete.\n");
+        return;
+    }
+
+    std::vector<std::string> roots = {"../../..", "..", "."};
+    std::string path;
+    for (const auto& root : roots)
+    {
+        std::string homing_cmake = root + "/homing/CMakeLists.txt";
+        std::string dynamics_cmake = root + "/dynamics_calibration/CMakeLists.txt";
+        if (access(homing_cmake.c_str(), F_OK) == 0 &&
+            access(dynamics_cmake.c_str(), F_OK) == 0)
+        {
+            path = root + "/homing_state.cfg";
+            break;
+        }
+    }
+
+    if (path.empty())
+    {
+        path = "homing_state.cfg";
+    }
+
+    std::ofstream state_file(path);
+    if (!state_file.is_open())
+    {
+        printf("failed to write homing state file.\n");
+        return;
+    }
+
+    state_file << "valid=1\n";
+    state_file << "created_unix=" << static_cast<long long>(time(NULL)) << "\n";
+    state_file << "joint1_min=" << joint1_min << "\n";
+    state_file << "joint1_max=" << joint1_max << "\n";
+    state_file << "joint2_min=" << joint2_min << "\n";
+    state_file << "joint2_max=" << joint2_max << "\n";
+    state_file.close();
+    printf("homing state written to %s\n", path.c_str());
+    printf("joint1 range: [%.3f, %.3f], joint2 range: [%.3f, %.3f]\n",
+           joint1_min, joint1_max, joint2_min, joint2_max);
+}
 
 static void add_timespec(struct timespec* ts, int64 addtime)
 {
@@ -146,7 +219,7 @@ OSAL_THREAD_FUNC run_main(void*)
 
     clock_gettime(CLOCK_MONOTONIC, &start);
     clock_gettime(CLOCK_MONOTONIC, &ts);//系统启动至今的时间
-    while (1)
+    while (is_killed != 2)
     {   
         hs ++;
         add_timespec(&ts, cycletime + toff);
@@ -180,9 +253,11 @@ OSAL_THREAD_FUNC run_main(void*)
         // printf("motor_1=%lu\n",byte_8.udata);
 
         control_word_mux.lock();
+        bool sent_zero_this_cycle = false;
         if(control_word == cmd_ready_switch_on)
         {
             control_word = cmd_zero;
+            sent_zero_this_cycle = true;
         }
         else if(control_word == cmd_zero)
         {
@@ -201,24 +276,34 @@ OSAL_THREAD_FUNC run_main(void*)
         rt_ethercat_run();//检查是否丢包
         rt_ethercat_get_data();
 
-        // logging...
-        // if(hs%1000==0)
-        // {
-        //     printf("time:%f\n",log_time);
-        // }
+        MotorStatus motor1_status{}, motor2_status{};
+        byte_8.udata = test_motor->leg_data_.motor_1;
+        motor_unpack_msg(byte_8.buffer, 1, motor1_status);
+        byte_8.udata = test_motor->leg_data_.motor_2;
+        motor_unpack_msg(byte_8.buffer, 2, motor2_status);
+
+        if (sent_zero_this_cycle)
+        {
+            homing_zero_sent = true;
+            homing_zero_hs = hs;
+            homing_range_valid = false;
+            printf("zero command sent, start moving joints to record safe range.\n");
+        }
+
+        if (homing_zero_sent && hs > homing_zero_hs + 200)
+        {
+            update_range(motor1_status.position, motor2_status.position);
+        }
+
         if(hs%500==0) //200ms
         {
-                
-            MotorStatus tmp_ms{};
-            byte_8.udata = test_motor->leg_data_.motor_1;
-            motor_unpack_msg(byte_8.buffer, 1, tmp_ms);
-            printf("joint 1:%.3f [rad]\n",tmp_ms.position);
-            // printf("%lu\n",byte_8.udata);
-                
-            byte_8.udata = test_motor->leg_data_.motor_2;
-            motor_unpack_msg(byte_8.buffer, 2, tmp_ms);
-            printf("joint 2:%.3f [rad]\n",tmp_ms.position);
-            // printf("%lu\n",byte_8.udata);
+            printf("joint 1:%.3f [rad]\n",motor1_status.position);
+            printf("joint 2:%.3f [rad]\n",motor2_status.position);
+            if (homing_range_valid)
+            {
+                printf("range 1:[%.3f, %.3f], range 2:[%.3f, %.3f]\n",
+                       joint1_min, joint1_max, joint2_min, joint2_max);
+            }
         }
     }
 }
@@ -263,6 +348,7 @@ int main() {
                 break;
             }
     }
+    write_homing_state();
     ec_close();
     return 0;
 }

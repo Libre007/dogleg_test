@@ -7,3 +7,4 @@ dynamics_calibration/data/
 .vscode/
 **/.vscode/
 
+homing_state.cfg
