@@ -1,0 +1,66 @@
+function [y, state] = state_machine(u,t)
+
+    persistent state_code current_state sub_state
+    if isempty(state_code)
+        state_code = 0;
+        current_state = 0;
+        sub_state = 0;
+    end
+ 
+    if bitand(u, uint16(hex2dec('6F'))) == hex2dec('27')
+        state_code = 5; % Operation enabled
+    elseif bitand(u, uint16(hex2dec('4F'))) == hex2dec('f')
+        state_code = -2; % Fault reaction active
+    elseif bitand(u, uint16(hex2dec('4F'))) == hex2dec('40')
+        state_code = 2; % Switch on disabled   
+    elseif bitand(u, uint16(hex2dec('4F'))) == 8
+        state_code = -3; % fault
+    elseif bitand(u, uint16(hex2dec('4F'))) == 0
+        state_code = 1; % not ready to switch on
+    elseif bitand(u, uint16(hex2dec('6F'))) == hex2dec('21')
+        state_code = 3; %Ready to switch on
+    elseif bitand(u, uint16(hex2dec('6F'))) == hex2dec('23')
+        state_code = 4; % Switch on
+    elseif bitand(u, uint16(hex2dec('6F'))) == hex2dec('07')
+        state_code = -1; % Quick stop active
+    end
+    
+    y = uint16(hex2dec('0'));
+    state = current_state;
+    if state_code > 1 && t>4
+        if current_state == 0 % for fault reset
+            y = uint16(hex2dec('80'));
+            sub_state = sub_state + 1;
+            if sub_state == 11
+                current_state = 1;
+                sub_state = 0;
+            end
+        elseif current_state == 1 % for shutdown
+            y = uint16(hex2dec('6'));
+            sub_state = sub_state + 1;
+            if sub_state == 11
+                current_state = 2;
+                sub_state = 0;
+            end
+        elseif current_state == 2 % for SwitchON
+            y = uint16(hex2dec('7'));
+            sub_state = sub_state + 1;
+            if sub_state == 11
+                current_state = 3;
+                sub_state = 0;
+            end
+        elseif current_state == 3 % for operationEn
+            y = uint16(hex2dec('f'));
+            sub_state = sub_state + 1;
+            if sub_state == 11
+                current_state = 4;
+                sub_state = 0;
+            end
+         elseif current_state == 4 % for operationEn
+            y = uint16(hex2dec('f'));
+        end
+    else
+        state = state_code;
+    end
+
+end
